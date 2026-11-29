@@ -85,6 +85,23 @@ local USER_DEFAULTS = {
     Enabled = true,
     AutoFarm = true,
     AutoDig = true,
+    FastShowerTween = false,
+    FastCoconutTween = false,
+    FastComboCoconutTween = false,
+    TeleportToRares = false,
+    RaresList = {
+        ["Gold Egg"] = true, ["Diamond Egg"] = true, ["Mythic Egg"] = true,
+        ["Gifted Gold Egg"] = true, ["Gifted Diamond Egg"] = true,
+        ["Gifted Mythic Egg"] = true, ["Tropical Drink"] = true,
+        ["Red Extract"] = true, ["Blue Extract"] = true,
+        ["Star Treat"] = true, ["Star Jelly"] = true,
+        Enzymes = true, Glitter = true, Glue = true, Oil = true,
+    },
+    RaresListText = "Gold Egg, Diamond Egg, Mythic Egg, Red Extract, Blue Extract, Tropical Drink",
+    MovementMode = "Auto",
+    TweenSpeed = 40,
+    MoveSpeed = 75,
+    FieldMoveSpeed = 75,
     AutoConvert = true,
     AutoTokens = true,
     AutoQuest = true,
@@ -148,7 +165,7 @@ local USER_DEFAULTS = {
 local DEFAULT_CONFIG = {
     ConvertPercent = 1,
     ConvertFinishPercent = 0.01,
-    TweenSpeed = 100,
+    TweenSpeed = 40,
     TokenTweenSpeed = 150,
     SmartMove = true,
     -- Atlas-style physics flight: far travel drives the character with
@@ -163,7 +180,9 @@ local DEFAULT_CONFIG = {
     -- 20, gentle; 200 is reserved for token chases and feels rubber-bandy
     -- over long legs).
     FlightResponsiveness = 20,
-    FieldMoveSpeed = 120,
+    MoveSpeed = 75,
+    FieldMoveSpeed = 75,
+    MovementMode = "Auto",
     SmartWalkDistance = 10,
     SmartArrivalDistance = 6,
     SmartFieldWalkTimeout = 12,
@@ -702,6 +721,13 @@ do
         for key, value in pairs(overrides) do Config[key] = value end
     end
 end
+-- Instant Shower/Rare teleport was retired; normal token routing remains on.
+Config.InstantRareTokens = false
+Config.ShowerInstantTP = false
+Config.FastShowerTween = false
+Config.FastCoconutTween = false
+Config.FastComboCoconutTween = false
+Config.TeleportToRares = false
 -- Mother Bear returns to the kaitun: "Feed Treats" and "Use Royal Jelly" tasks now have
 -- automatic handlers; pollen/mob tasks go through the quest router like other bears.
 -- Polar Bear joined last: run when the other bears have nothing to do.
@@ -886,6 +912,8 @@ local Runtime = {
     Detail = "Waiting for character",
     StartedAt = os.clock(),
     Connections = {},
+    NamedConnections = {},
+    Char = {Character = nil, Humanoid = nil, Root = nil, Cancelled = true},
     MovementOwner = nil,
     TweenRoot = nil,
     TweenRootWasAnchored = false,
@@ -915,6 +943,8 @@ local Runtime = {
     LastStatsRefresh = -math.huge,
     TokenCooldowns = setmetatable({}, {__mode = "k"}),
     TokenFirstSeen = setmetatable({}, {__mode = "k"}),
+    RareEvents = {},
+    RareEventCooldowns = {},
     TokensCollected = 0,
     LastTokenPlan = "",
     LastTokenScore = 0,
@@ -1056,6 +1086,45 @@ function connect(signal, callback)
     return connection
 end
 
+function cancelNamedConnection(name)
+    local connection = Runtime.NamedConnections[name]
+    if connection then pcall(connection.Disconnect, connection) end
+    Runtime.NamedConnections[name] = nil
+end
+
+function connectNamed(name, signal, callback)
+    cancelNamedConnection(name)
+    local connection = signal:Connect(callback)
+    Runtime.NamedConnections[name] = connection
+    table.insert(Runtime.Connections, connection)
+    return connection
+end
+
+function bindCharacter(character)
+    cancelNamedConnection("character_died")
+    local humanoid = character and character:WaitForChild("Humanoid", 8)
+    local root = character and character:WaitForChild("HumanoidRootPart", 8)
+    if not character or not humanoid or not root then
+        Runtime.Char.Character, Runtime.Char.Humanoid, Runtime.Char.Root = nil, nil, nil
+        Runtime.Char.Cancelled = true
+        return false
+    end
+    Runtime.Char.Character = character
+    Runtime.Char.Humanoid = humanoid
+    Runtime.Char.Root = root
+    Runtime.Char.Cancelled = false
+    connectNamed("character_died", humanoid.Died, function()
+        Runtime.Char.Cancelled = true
+        pcall(cancelMovement)
+    end)
+    return true
+end
+
+connectNamed("character_added", Player.CharacterAdded, function(character)
+    bindCharacter(character)
+end)
+if Player.Character then bindCharacter(Player.Character) end
+
 function setStatus(state, detail)
     if Runtime.MeteorPriorityActive and Runtime.MeteorHandling and state ~= "Auto meteor" then return end
     Runtime.State = state or Runtime.State
@@ -1087,13 +1156,15 @@ end
 function getCharacter(timeout)
     local deadline = os.clock() + (timeout or 20)
     repeat
-        local character = Player.Character
-        local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-        local root = character and character:FindFirstChild("HumanoidRootPart")
-        if character and humanoid and root and humanoid.Health > 0 then
+        local character = Runtime.Char.Character
+        local humanoid = Runtime.Char.Humanoid
+        local root = Runtime.Char.Root
+        if character and humanoid and root and not Runtime.Char.Cancelled
+            and character.Parent and humanoid.Health > 0 and root.Parent then
             return character, humanoid, root
         end
-        task.wait(0.2)
+        if Player.Character and Player.Character ~= character then bindCharacter(Player.Character) end
+        RunService.Heartbeat:Wait()
     until not Runtime.Running or os.clock() >= deadline
     return nil
 end
@@ -1662,6 +1733,10 @@ end
     Runtime.TweenRootWasAnchored = false
 end
 
+function configuredMoveSpeed()
+    return math.max(1, tonumber(Config.MoveSpeed or Config.FieldMoveSpeed) or 75)
+end
+
 function restoreFieldMoveSpeed(expectedGeneration)
     if expectedGeneration ~= nil and Runtime.FieldSpeedGeneration ~= expectedGeneration then return end
     local humanoid = Runtime.FieldSpeedHumanoid
@@ -1669,7 +1744,7 @@ function restoreFieldMoveSpeed(expectedGeneration)
     if humanoid and humanoid.Parent and original ~= nil then
         pcall(function()
             -- If the game changed speed via buff/debuff, do not overwrite the new value.
-            if humanoid.WalkSpeed == Config.FieldMoveSpeed then humanoid.WalkSpeed = original end
+            if humanoid.WalkSpeed == configuredMoveSpeed() then humanoid.WalkSpeed = original end
         end)
     end
     Runtime.FieldSpeedHumanoid = nil
@@ -1682,7 +1757,7 @@ function applyFieldMoveSpeed(humanoid, generation)
     Runtime.FieldSpeedHumanoid = humanoid
     Runtime.FieldSpeedOriginal = humanoid.WalkSpeed
     Runtime.FieldSpeedGeneration = generation
-    pcall(function() humanoid.WalkSpeed = Config.FieldMoveSpeed end)
+    pcall(function() humanoid.WalkSpeed = configuredMoveSpeed() end)
 end
 
 -- Glide engine ----------------------------------------------------------------
@@ -1922,6 +1997,158 @@ function walkFieldPath(humanoid, root, position, generation)
     return (root.Position - position).Magnitude <= math.max(4, Config.SmartArrivalDistance + 2)
 end
 
+-- DAUBUOI MOVEMENT BACKEND: TweenSpeed is converted to AlignPosition
+-- MaxVelocity * 10, matching the supplied source (40 -> 400).
+function daubuoiTweenTo(position, speed, generation)
+    local humanoid = Runtime.Char.Humanoid
+    local root = Runtime.Char.Root
+    if not position or not humanoid or not root or Runtime.Char.Cancelled then return false end
+    local destination = position
+    if root.Position.Y < destination.Y then
+        destination += Vector3.new(0, 6, 0)
+    end
+    destination += Vector3.new(0, 4, 0)
+    local maxVelocity = math.max(1, (tonumber(speed) or tonumber(Config.TweenSpeed) or 40) * 10)
+    local distance = (root.Position - destination).Magnitude
+    if distance <= 4 then return true end
+    local attachment = root:FindFirstChild("RootAttachment")
+    if not attachment then return false end
+
+    local alignPosition = Instance.new("AlignPosition")
+    alignPosition.Mode = Enum.PositionAlignmentMode.OneAttachment
+    alignPosition.Attachment0 = attachment
+    alignPosition.Responsiveness = 20
+    alignPosition.MaxForce = math.huge
+    alignPosition.MaxVelocity = maxVelocity
+    alignPosition.Position = destination
+    alignPosition.Parent = root
+
+    local alignOrientation = Instance.new("AlignOrientation")
+    alignOrientation.Attachment0 = attachment
+    alignOrientation.Mode = Enum.OrientationAlignmentMode.OneAttachment
+    alignOrientation.RigidityEnabled = true
+    alignOrientation.CFrame = root.CFrame
+    alignOrientation.Parent = root
+
+    local character = Runtime.Char.Character
+    Runtime.TweenNoclipGeneration = generation
+    connectNamed("tween_noclip", RunService.PreSimulation, function()
+        if not character or not character.Parent then return end
+        for _, part in ipairs(character:GetDescendants()) do
+            if part:IsA("BasePart") and part.CanCollide then part.CanCollide = false end
+        end
+    end)
+    humanoid:ChangeState(Enum.HumanoidStateType.Physics)
+    local started = os.clock()
+    local deadline = math.min(30, distance / maxVelocity + 2)
+    while Runtime.Running and Runtime.TweenGeneration == generation
+        and Runtime.Char.Root == root and not Runtime.Char.Cancelled
+        and humanoid.Health > 0 and root.Parent
+        and os.clock() - started < deadline
+        and (root.Position - destination).Magnitude > 4 do
+        RunService.Heartbeat:Wait()
+    end
+    local arrived = Runtime.TweenGeneration == generation
+        and humanoid.Health > 0 and root.Parent ~= nil
+        and (root.Position - destination).Magnitude <= 4
+    if Runtime.TweenNoclipGeneration == generation then
+        cancelNamedConnection("tween_noclip")
+        Runtime.TweenNoclipGeneration = nil
+    end
+    pcall(function() alignPosition:Destroy() end)
+    pcall(function() alignOrientation:Destroy() end)
+    if humanoid.Health > 0 then
+        pcall(function() humanoid:ChangeState(Enum.HumanoidStateType.Freefall) end)
+        local settleDeadline = os.clock() + 2
+        while Runtime.Running and Runtime.TweenGeneration == generation
+            and Runtime.Char.Root == root and not Runtime.Char.Cancelled
+            and humanoid.Health > 0 and root.Parent
+            and root.AssemblyLinearVelocity.Magnitude > 0.1
+            and os.clock() < settleDeadline do
+            RunService.Heartbeat:Wait()
+        end
+        if Runtime.Char.Root == root and humanoid.Health > 0 then
+            pcall(function() humanoid:ChangeState(Enum.HumanoidStateType.Running) end)
+        end
+    end
+    return arrived
+end
+
+-- DAUBUOI WALK BACKEND: field movement is driven by Humanoid:Move on
+-- PreRender, not a MoveTo target that can stall after a respawn.
+function daubuoiWalkTo(position, generation)
+    local humanoid = Runtime.Char.Humanoid
+    local root = Runtime.Char.Root
+    if not position or not humanoid or not root or Runtime.Char.Cancelled then return false end
+    local started = os.clock()
+    local deadline = math.min(12, (root.Position - position).Magnitude
+        / math.max(1, tonumber(Config.MoveSpeed or Config.FieldMoveSpeed) or 75) + 3)
+    local lastPosition = root.Position
+    local lastProgress = started
+    applyFieldMoveSpeed(humanoid, generation)
+    Runtime.WalkGeneration = generation
+    connectNamed("walk_move", RunService.PreRender, function()
+        local currentRoot = Runtime.Char.Root
+        local currentHumanoid = Runtime.Char.Humanoid
+        if currentRoot ~= root or currentHumanoid ~= humanoid
+            or Runtime.Char.Cancelled or currentHumanoid.Health <= 0 then return end
+        local delta = Vector3.new(position.X - currentRoot.Position.X, 0,
+            position.Z - currentRoot.Position.Z)
+        if delta.Magnitude > 0.05 then
+            currentHumanoid:Move(delta.Unit, false)
+        else
+            currentHumanoid:Move(Vector3.zero, false)
+        end
+    end)
+    while Runtime.Running and Runtime.TweenGeneration == generation
+        and Runtime.Char.Root == root and not Runtime.Char.Cancelled
+        and humanoid.Health > 0 and root.Parent
+        and os.clock() < deadline do
+        local distance = (Vector3.new(root.Position.X, 0, root.Position.Z)
+            - Vector3.new(position.X, 0, position.Z)).Magnitude
+        if distance <= 4 then break end
+        if (root.Position - lastPosition).Magnitude > 0.1 then
+            lastPosition = root.Position
+            lastProgress = os.clock()
+        elseif os.clock() - started > 0.35 and os.clock() - lastProgress > 0.2 then
+            break
+        end
+        RunService.Heartbeat:Wait()
+    end
+    local arrived = Runtime.TweenGeneration == generation
+        and Runtime.Char.Root == root and not Runtime.Char.Cancelled
+        and humanoid.Health > 0
+        and (Vector3.new(root.Position.X, 0, root.Position.Z)
+            - Vector3.new(position.X, 0, position.Z)).Magnitude <= 4
+    -- Some clients do not dispatch PreRender while the window is unfocused;
+    -- give the same field move a short MoveTo fallback instead of ending the
+    -- token chase immediately after a successful cross-field tween.
+    if not arrived and Runtime.TweenGeneration == generation
+        and Runtime.Char.Root == root and not Runtime.Char.Cancelled
+        and humanoid.Health > 0 then
+        humanoid:MoveTo(Vector3.new(position.X, root.Position.Y, position.Z))
+        local fallbackDeadline = os.clock() + 1.5
+        while Runtime.Running and Runtime.TweenGeneration == generation
+            and Runtime.Char.Root == root and not Runtime.Char.Cancelled
+            and humanoid.Health > 0 and os.clock() < fallbackDeadline do
+            local fallbackDistance = (Vector3.new(root.Position.X, 0, root.Position.Z)
+                - Vector3.new(position.X, 0, position.Z)).Magnitude
+            if fallbackDistance <= 4 then
+                arrived = true
+                break
+            end
+            RunService.Heartbeat:Wait()
+        end
+    end
+    if Runtime.WalkGeneration == generation then
+        cancelNamedConnection("walk_move")
+        Runtime.WalkGeneration = nil
+    end
+    pcall(function() humanoid:Move(Vector3.zero, false) end)
+    restoreFieldMoveSpeed(generation)
+    return arrived
+end
+
 function tweenTo(target, speed, owner, forceWalk, preferGlide)
     local position
     local targetCFrame
@@ -1966,6 +2193,8 @@ function tweenTo(target, speed, owner, forceWalk, preferGlide)
     -- Supersede any older move before choosing the new route.
     Runtime.TweenGeneration += 1
     local generation = Runtime.TweenGeneration
+    cancelNamedConnection("walk_move")
+    Runtime.WalkGeneration = nil
     Runtime.Glide = nil
     restoreFieldMoveSpeed()
     releaseTweenRoot()
@@ -1976,21 +2205,44 @@ function tweenTo(target, speed, owner, forceWalk, preferGlide)
     local distance = (root.Position - position).Magnitude
     local startField = flowerFieldAtPosition(root.Position, Config.TokenFieldPadding)
     local targetField = flowerFieldAtPosition(position, 0)
-    local walkingInsideField = startField ~= nil and targetField == startField
+    local targetInsideStart = startField ~= nil
+        and fieldContainsPosition(startField, position, Config.TokenFieldPadding)
+    local walkingInsideField = startField ~= nil
+        and (targetField == startField or targetInsideStart)
+    local movementMode = string.lower(tostring(Config.MovementMode or "Tween"))
+    local forceTween = movementMode == "tween"
+    local forceWalkMode = movementMode == "walk"
+    local autoMode = movementMode == "auto"
+    local useTween = not forceWalk and (forceTween
+        or (autoMode and (not walkingInsideField or preferGlide)))
+    local useFieldWalk = forceWalk or forceWalkMode
+        or (autoMode and walkingInsideField and not preferGlide)
+
+    -- Auto mode walks inside the current field at MoveSpeed and uses the
+    -- daubuoi physics tween only for travel to another field/place.
+    if useTween then
+        local arrived = daubuoiTweenTo(position, speed, generation)
+        if Runtime.TweenGeneration == generation then Runtime.MovementOwner = nil end
+        return arrived, arrived and nil or "daubuoi tween timeout"
+    end
 
     -- Always walk when both points are inside the same FlowerZone, exactly like a
     -- normal player. Short non-field moves also walk. Obstruction falls back to tween.
     -- Meteor tokens always walk. If a token is no longer in the current field,
     -- cancel the target instead of tweening the player across fields.
-    if forceWalk and not walkingInsideField then
+    if (forceWalk or forceWalkMode) and not walkingInsideField then
         Runtime.MovementOwner = nil
         return false, "walk target outside current field"
+    end
+    if useFieldWalk then
+        local arrived = daubuoiWalkTo(position, generation)
+        if Runtime.TweenGeneration == generation then Runtime.MovementOwner = nil end
+        return arrived, arrived and nil or "daubuoi walk timeout"
     end
     -- preferGlide bypasses the walk branch: the vic-ride targets a point IN
     -- THE AIR (mob head) whose XZ is inside the field - without this flag the
     -- walk path would ground-follow the mob instead of gliding onto it.
-    if forceWalk or (not preferGlide and Config.SmartMove
-        and (walkingInsideField or distance <= Config.SmartWalkDistance)) then
+    if useFieldWalk then
         -- GROUND-LEVEL walk goal: token targets carry +1.5 Y - walking at an
         -- elevated point makes the humanoid tip-toe/hop, and the arrival snap
         -- then lifts the character 1.5 studs just to fall right back (the
@@ -2020,7 +2272,7 @@ function tweenTo(target, speed, owner, forceWalk, preferGlide)
             walkFieldPath(humanoid, root, position, generation)
         end
         humanoid:MoveTo(position)
-        local maxWalkTime = forceWalk and math.min(4, Config.SmartFieldWalkTimeout)
+        local maxWalkTime = (forceWalk or forceWalkMode) and math.min(4, Config.SmartFieldWalkTimeout)
             or (walkingInsideField and Config.SmartFieldWalkTimeout or 4)
         local walkDeadline = os.clock() + math.clamp(
             distance / math.max(humanoid.WalkSpeed, 1) + 1.5,
@@ -2303,6 +2555,10 @@ end
 
 function cancelMovement()
     Runtime.TweenGeneration += 1
+    cancelNamedConnection("walk_move")
+    Runtime.WalkGeneration = nil
+    cancelNamedConnection("tween_noclip")
+    Runtime.TweenNoclipGeneration = nil
     Runtime.Glide = nil
     Runtime.TweenRootReleaseAt = nil
     Runtime.MovementOwner = nil
@@ -2377,6 +2633,40 @@ task.spawn(function()
     while Runtime.Running do
         task.wait(20)
         pruneConnections()
+    end
+end)
+
+-- Detected-feature shower movement: WarningDisk size 30 is Coconut and size 8
+-- is the Beesmas/light shower marker. This uses the normal physics tween, not
+-- the retired direct CFrame Instant Shower TP.
+function Runtime.ShowerInstantStep()
+    if not (Config.FastShowerTween and Config.Enabled and Config.AutoFarm) then return false end
+    local particles = workspace:FindFirstChild("Particles")
+    local _, _, root = getCharacter(1)
+    if not particles or not root then return false end
+    local best, bestDistance
+    for _, object in ipairs(particles:GetChildren()) do
+        local isMarker = object.Name == "WarningDisk" and object:IsA("BasePart")
+        local sizeX = isMarker and object.Size.X or 0
+        if isMarker and (math.abs(sizeX - 30) < 0.1 or math.abs(sizeX - 8) < 0.1) then
+            local distance = (object.Position - root.Position).Magnitude
+            if not bestDistance or distance < bestDistance then best, bestDistance = object, distance end
+        elseif object.Name == "Coconut" or object.Name == "Beesmas Light" or object.Name == "BeesmasLight" then
+            local position = objectPosition(object)
+            local distance = position and (position - root.Position).Magnitude
+            if distance and (not bestDistance or distance < bestDistance) then best, bestDistance = object, distance end
+        end
+    end
+    if not best then return false end
+    local position = objectPosition(best)
+    return position and tweenTo(CFrame.new(position + Vector3.new(0, 1.5, 0)),
+        Config.TokenTweenSpeed, "FastShower") or false
+end
+
+task.spawn(function()
+    while Runtime.Running do
+        if Config.FastShowerTween then pcall(Runtime.ShowerInstantStep) end
+        task.wait(0.15)
     end
 end)
 
@@ -3808,8 +4098,68 @@ local function growHiveOneBee()
     return hatchOneBasicEgg()
 end
 
--- Wealth Clock is a ToyEvent instant. Prefer the game's replicated ToyTimes and
--- Cooldown values so re-executing the kaitun does not reset its one-hour timer.
+-- Wealth Clock helpers. The game has used both ToyTimes (server epoch) and
+-- ToyPlaytimes (session playtime) across builds; accept either shape instead
+-- of silently treating an available clock as permanently unavailable.
+function wealthClockStamp(stats)
+    if type(stats) ~= "table" then return nil, nil end
+    local times = stats.ToyTimes
+    if type(times) == "table" and tonumber(times["Wealth Clock"]) then
+        return tonumber(times["Wealth Clock"]), "clock"
+    end
+    times = stats.ToyPlaytimes
+    if type(times) == "table" and tonumber(times["Wealth Clock"]) then
+        return tonumber(times["Wealth Clock"]), "playtime"
+    end
+    return nil, nil
+end
+
+function wealthClockNow(stats, basis)
+    if basis ~= "playtime" then return MaterialSystem.Clock() end
+    if type(stats) ~= "table" then return nil end
+    local direct = tonumber(stats.TotalPlaytime or stats.Playtime)
+    if direct then return direct end
+    local loaded = tonumber(stats.PlaytimeAtLoad)
+    local loadTime = tonumber(stats.LoadTime)
+    if loaded and loadTime then
+        return loaded + (MaterialSystem.Clock() - loadTime)
+    end
+    return nil
+end
+
+function wealthClockReady(toy)
+    -- Some client builds omit the toy model while the server remote still
+    -- accepts the tap; allow the remote fallback in that case.
+    if not toy then return true, "not replicated" end
+    local activatables = ReplicatedStorage:FindFirstChild("Activatables")
+    local toysModule = activatables and activatables:FindFirstChild("Toys")
+    if toysModule then
+        local okModule, module = pcall(require, toysModule)
+        if okModule and type(module) == "table" and type(module.ButtonText) == "function" then
+            local okText, text, status = pcall(module.ButtonText, Players.LocalPlayer, toy)
+            if okText and text ~= nil then
+                if status == "Red" then return false, tostring(text) end
+                return true, tostring(text)
+            end
+        end
+    end
+    local prompt = toy:FindFirstChildWhichIsA("ProximityPrompt", true)
+    if prompt and prompt.Enabled == false then return false, "prompt disabled" end
+    for _, desc in ipairs(toy:GetDescendants()) do
+        if desc:IsA("TextLabel") or desc:IsA("TextButton") then
+            local text = tostring(desc.Text or "")
+            local color = desc.TextColor3
+            if (color.R > 0.6 and color.G < 0.45) or text:find("%d+:%d+") then
+                return false, text
+            end
+        end
+    end
+    return true, nil
+end
+
+-- Wealth Clock is a ToyEvent instant. Prefer the game's replicated ToyTimes,
+-- ToyPlaytimes and Cooldown values so re-executing the kaitun does not reset
+-- its one-hour timer.
 function Runtime.ClaimWealthClock()
     if not Config.AutoWealthClock or not Config.Enabled or Runtime.MeteorPriorityActive then return false end
     -- The walk below SUPERSEDES the shared mover. Firing it mid-conversion yanks
@@ -3830,24 +4180,12 @@ function Runtime.ClaimWealthClock()
     local cooldown = toy and toy:FindFirstChild("Cooldown")
     if cooldown and cooldown:IsA("ValueBase") then interval = math.max(60, tonumber(cooldown.Value) or interval) end
 
-    local serverNow = os.time()
-    if type(Runtime.ServerNowFunction) ~= "function" then
-        local module = ReplicatedStorage:FindFirstChild("OsTime")
-        if module and module:IsA("ModuleScript") then
-            local ok, value = pcall(require, module)
-            if ok and type(value) == "function" then Runtime.ServerNowFunction = value end
-        end
-    end
-    if type(Runtime.ServerNowFunction) == "function" then
-        local ok, value = pcall(Runtime.ServerNowFunction)
-        if ok and tonumber(value) then serverNow = tonumber(value) end
-    end
-
     local stats = getStats(false)
-    local toyTimes = type(stats) == "table" and stats.ToyTimes or nil
-    local lastActivation = type(toyTimes) == "table" and tonumber(toyTimes["Wealth Clock"]) or nil
+    local lastActivation, timeBasis = wealthClockStamp(stats)
+    local currentClock = wealthClockNow(stats, timeBasis)
     if lastActivation then
-        local remaining = interval - (serverNow - lastActivation)
+        local elapsed = currentClock and (currentClock - lastActivation) or nil
+        local remaining = elapsed and (interval - elapsed) or 0
         if remaining > 0 then
             Runtime.NextWealthClockCheck = now + math.max(1, math.min(remaining, tonumber(Config.WealthClockCheckInterval) or 15))
             return false
@@ -3865,11 +4203,21 @@ function Runtime.ClaimWealthClock()
     -- Falls back to the pure remote claim if the toy is not replicated.
     local clockToy = workspace:FindFirstChild("Toys")
     clockToy = clockToy and clockToy:FindFirstChild("Wealth Clock")
+    local ready, readyText = wealthClockReady(clockToy)
+    if not ready then
+        Runtime.NextWealthClockCheck = now + 30
+        setStatus("Wealth Clock", "Cooldown: " .. tostring(readyText or "busy"))
+        return false
+    end
     local anchor = clockToy and (clockToy:FindFirstChild("Platform", true) or clockToy)
     local clockPosition = anchor and objectPosition(anchor)
     if clockPosition and not Runtime.MeteorPriorityActive and Runtime.MovementOwner == nil then
         setStatus("Wealth Clock", "Walking to the clock")
-        tweenTo(CFrame.new(clockPosition + Vector3.new(0, 3, 0)), Config.TweenSpeed, "WealthClock")
+        local arrived = tweenTo(CFrame.new(clockPosition + Vector3.new(0, 3, 0)), Config.TweenSpeed, "WealthClock")
+        if not arrived then
+            Runtime.NextWealthClockCheck = now + 20
+            return false
+        end
         task.wait(0.3)
     end
     if Runtime.MeteorPriorityActive then
@@ -3888,6 +4236,9 @@ function Runtime.ClaimWealthClock()
             return false
         end
     end
+    local prompt = clockToy and clockToy:FindFirstChildWhichIsA("ProximityPrompt", true)
+    local firePrompt = rawget(ENV, "fireproximityprompt")
+    if prompt and type(firePrompt) == "function" then pcall(firePrompt, prompt) end
     local ok = remoteCall("ToyEvent", "Wealth Clock")
     if ok then
         local before = lastActivation
@@ -3896,8 +4247,7 @@ function Runtime.ClaimWealthClock()
             -- timestamp is not proof the server accepted this fire, and treating
             -- it as one locked the clock out for a hour on a rejected claim.
             local fresh = getStats(true)
-            local toyTimes = type(fresh) == "table" and fresh.ToyTimes or nil
-            local stamp = type(toyTimes) == "table" and tonumber(toyTimes["Wealth Clock"]) or nil
+            local stamp = wealthClockStamp(fresh)
             if stamp and stamp ~= before then
                 Runtime.WealthClockClaims += 1
                 Runtime.NextWealthClockCheck = os.clock() + interval
@@ -4396,6 +4746,139 @@ local function tokenDescriptor(token)
     local value = token:FindFirstChild("TokenType") or token:FindFirstChild("Type")
     if value and value:IsA("StringValue") then descriptor ..= " " .. string.lower(value.Value) end
     return descriptor
+end
+
+-- Rare loot IDs copied from the supplied SeaHub source. Gifted egg drops can
+-- reuse the normal egg icon, so name/type aliases are included as fallback.
+RARE_TOKEN_TEXTURES = {
+    ["1674871631"] = "Ticket", ["2504978518"] = "Glue",
+    ["1952796032"] = "Pineapple", ["1952740625"] = "Strawberry",
+    ["2028453802"] = "Blueberry", ["1952682401"] = "Sunflower Seed",
+    ["2028574353"] = "Treat", ["1838129169"] = "Gumdrop",
+    ["2495935291"] = "Red Extract", ["2495936060"] = "Blue Extract",
+    ["2545746569"] = "Oil", ["2542899798"] = "Glitter",
+    ["2584584968"] = "Enzymes", ["3835877932"] = "Tropical Drink",
+    ["1471850677"] = "Diamond Egg", ["1471849394"] = "Gold Egg",
+    ["4520739302"] = "Mythic Egg", ["2028603146"] = "Star Treat",
+    ["1471882621"] = "Royal Jelly", ["2319943273"] = "Star Jelly",
+    ["2306224708"] = "Moon Charm", ["5144657109"] = "Super Smoothie",
+    ["4483236276"] = "Bitterberry", ["4483230719"] = "Festive Bean",
+    ["6077173317"] = "Gingerbread Bear", ["1472135114"] = "Honey Token",
+    ["4935580111"] = "Purple Potion", ["6087969886"] = "Snowflake",
+    ["2529092020"] = "Magic Bean", ["4483267595"] = "Neonberry",
+    ["8277783113"] = "Swirled Wax", ["8277778300"] = "Soft Wax",
+    ["8277780065"] = "Hard Wax", ["827778166"] = "Caustic Wax",
+}
+RARE_TOKEN_NAME_ALIASES = {
+    ["diamond egg"] = true, ["gold egg"] = true, ["mythic egg"] = true,
+    ["star egg"] = true, ["gifted silver egg"] = true,
+    ["gifted gold egg"] = true, ["gifted golden egg"] = true,
+    ["gifted diamond egg"] = true, ["gifted mythic egg"] = true,
+    ["red extract"] = true, ["blue extract"] = true,
+    ["tropical drink"] = true, ["tropicaldrink"] = true,
+    ["purple potion"] = true, ["purple poition"] = true,
+    ["super smoothie"] = true, ["swirled wax"] = true,
+    ["soft wax"] = true, ["hard wax"] = true, ["caustic wax"] = true,
+    ["star treat"] = true, ["star jelly"] = true, ["royal jelly"] = true,
+    ["glitter"] = true, ["glue"] = true, ["enzymes"] = true,
+}
+
+function normalizeRareAssetId(value)
+    return tostring(value or ""):lower():gsub("rbxassetid://", ""):gsub("%?.*$", "")
+end
+
+function rareTokenKind(token)
+    if not token or not token.Parent then return nil end
+    local descriptor = string.lower(tostring(token.Name or ""))
+    local value = token:FindFirstChild("TokenType") or token:FindFirstChild("Type")
+    if value and value:IsA("StringValue") then descriptor ..= " " .. string.lower(value.Value) end
+    for alias in pairs(RARE_TOKEN_NAME_ALIASES) do
+        if descriptor == alias or descriptor:find(alias, 1, true) then return alias end
+    end
+    for _, child in ipairs(token:GetDescendants()) do
+        if child:IsA("Decal") or child:IsA("Texture") then
+            local kind = RARE_TOKEN_TEXTURES[normalizeRareAssetId(child.Texture)]
+            if kind then return kind end
+        end
+    end
+    local direct = token:GetAttribute("Texture") or token:GetAttribute("TextureId")
+    return RARE_TOKEN_TEXTURES[normalizeRareAssetId(direct)]
+end
+
+function rareKindSelected(kind)
+    if not kind or type(Config.RaresList) ~= "table" then return false end
+    local wanted = string.lower(tostring(kind))
+    for name, enabled in pairs(Config.RaresList) do
+        if enabled and string.lower(tostring(name)) == wanted then return true end
+    end
+    return false
+end
+
+-- DAUBUOI-STYLE RARE TRACKING: CollectibleEvent reports the authoritative
+-- spawn position and lifetime. Physical token parts can be locally hidden or
+-- dimmed by the anti-lag pass, so rare pickup must not depend on their visual
+-- state or on a later workspace scan.
+do
+    local collectibleEvent = Events:FindFirstChild("CollectibleEvent")
+    if collectibleEvent and collectibleEvent:IsA("RemoteEvent") then
+        connect(collectibleEvent.OnClientEvent, function(action, payload)
+            if type(payload) ~= "table" then return end
+            local id = tostring(payload.ID or payload.Id or "")
+            if id == "" then return end
+            if action == "Remove" or action == "Collect" or action == "Collected" then
+                Runtime.RareEvents[id] = nil
+                Runtime.RareEventCooldowns[id] = nil
+                return
+            end
+            if action ~= "Spawn" then return end
+            local position = payload.Pos or payload.Position
+            if typeof(position) ~= "Vector3" then return end
+            local icon = normalizeRareAssetId(payload.Icon or payload.Texture)
+            local kind = RARE_TOKEN_TEXTURES[icon]
+            if not kind and payload.Rainbow then kind = "Sticker" end
+            if not kind or not rareKindSelected(kind) then return end
+            local duration = math.max(1, tonumber(payload.Dur or payload.Duration) or 15)
+            Runtime.RareEvents[id] = {
+                EventRare = true, ID = id, Position = position, Kind = kind,
+                Expires = os.clock() + duration,
+            }
+        end)
+    end
+end
+
+function Runtime.InstantTeleportTo(position, owner)
+    local _, humanoid, root = getCharacter(1)
+    if not root or not position then return false end
+    pcall(cancelMovement)
+    Runtime.MovementOwner = owner or "InstantLoot"
+    root.CFrame = CFrame.new(position + Vector3.new(0, 1.5, 0))
+    if humanoid then pcall(function() humanoid:ChangeState(Enum.HumanoidStateType.GettingUp) end) end
+    return true
+end
+
+function Runtime.FindRareToken()
+    if not Config.InstantRareTokens then return nil end
+    local now = os.clock()
+    local _, _, root = getCharacter(1)
+    if not root then return nil end
+    local best, bestDistance
+    -- Prefer event records. They remain valid even when the token instance is
+    -- transparent/hidden and therefore fix the old "already picked" behavior.
+    for id, record in pairs(Runtime.RareEvents) do
+        if not record.Position or record.Expires <= now
+            or now < (Runtime.RareEventCooldowns[id] or 0) then
+            Runtime.RareEvents[id] = nil
+        else
+            local distance = (record.Position - root.Position).Magnitude
+            if not bestDistance or distance < bestDistance then
+                best, bestDistance = record, distance
+            end
+        end
+    end
+    -- No physical-folder fallback: a token already collected can remain as a
+    -- faded client instance. Event records are the authoritative spawn/collect
+    -- lifecycle and prevent teleporting to stale visuals.
+    return best
 end
 
 local function tokenNumber(token, names)
@@ -5063,14 +5546,38 @@ local function takeCachedRouteToken()
 end
 
 local function collectToken(token, owner)
-    if not tokenAllowed(token) then return false end
-    local position = objectPosition(token)
+    local eventRare = type(token) == "table" and token.EventRare == true
+    if not eventRare and not tokenAllowed(token) then return false end
+    local position = eventRare and token.Position or objectPosition(token)
     if not position then return false end
+    local rareKind = eventRare and token.Kind or rareTokenKind(token)
+    -- Only an authoritative CollectibleEvent record may trigger instant TP.
+    -- Physical token instances are always walked, because stale/faded parts can
+    -- survive after the server has already collected the token.
+    local instantRare = eventRare and Config.InstantRareTokens and rareKindSelected(rareKind)
     local field = standingField()
-    if not field or not fieldContainsPosition(field, position, 0)
-        or not tokenNearFieldSurface(field, position) then return false end
+    if not instantRare and (not field or not fieldContainsPosition(field, position, 0)
+        or not tokenNearFieldSurface(field, position)) then return false end
     Runtime.TokenCooldowns[token] = os.clock() + Config.TokenAttemptCooldown
     local movementOwner = owner or "Token"
+    if instantRare then
+        local moved = Runtime.InstantTeleportTo(position, "RareToken:" .. tostring(rareKind))
+        if not moved then return false end
+        if eventRare then
+            Runtime.RareEventCooldowns[token.ID] = os.clock() + 0.65
+        end
+        task.wait(0.1)
+        Runtime.DigOnce()
+        task.wait(0.1)
+        local _, _, root = getCharacter(1)
+        local collected = eventRare or not token.Parent or (root and (root.Position - position).Magnitude <= 8)
+        if eventRare then Runtime.RareEvents[token.ID] = nil end
+        if collected then
+            Runtime.TokensCollected += 1
+            if not eventRare then Runtime.TokenCooldowns[token] = os.clock() + 0.45 end
+        end
+        return collected
+    end
     -- Choke-point threat guard: every chase passes here (moon charms and the
     -- vic/planter sweeps too, where the avoid worker is disabled). Mob-fight
     -- owners intentionally walk INTO the mob and are exempt.
@@ -5135,18 +5642,31 @@ local function collectToken(token, owner)
     return collected
 end
 
+-- Detected-feature priority worker: only event-authoritative, selected rares
+-- are instant-teleported. Ordinary physical tokens remain on normal routing.
+task.spawn(function()
+    while Runtime.Running do
+        if Config.TeleportToRares and Config.Enabled then
+            local rare = Runtime.FindRareToken()
+            if rare then pcall(collectToken, rare, "RareTokenPriority") end
+        end
+        task.wait(0.12)
+    end
+end)
+
 local function sweepTokens(duration, owner)
-    if not Config.AutoTokens then return 0 end
+    if not Config.AutoTokens and not Config.InstantRareTokens then return 0 end
     local deadline = os.clock() + math.max(0, duration or Config.TokenSweepDuration)
     local collected, attempts = 0, 0
     local meteorOwner = string.find(tostring(owner or ""), "Meteor", 1, true) == 1
     while Runtime.Running and Config.Enabled and os.clock() < deadline
+        and (Config.AutoTokens or Config.InstantRareTokens)
         and (not Runtime.MeteorPriorityActive or meteorOwner)
         and collected < Config.TokenMaxPerSweep and attempts < Config.TokenMaxPerSweep * 2 do
         -- ROUTE CACHE truoc: 1 plan phuc vu ca sweep - full scan + DFS chi
         -- chay lai khi cache het/het han. (Sprinkler flood truoc day quet
         -- lai toan bo token per token = fps drop.)
-        local token = takeCachedRouteToken()
+        local token = Config.InstantRareTokens and Runtime.FindRareToken() or takeCachedRouteToken()
         if not token then
             token = findBestTokenInStandingField()
         end
@@ -15026,8 +15546,16 @@ local Library = loadstring([[
 									ListNew[i] = v
 									Callback(i,v)
 								end
-								Dropdowntitle.Text = ''
-								Dropdowntitle.PlaceholderText = Title..': '
+								-- Multi-select dropdowns must remain visible even without search mode.
+								-- Search mode uses the placeholder while the non-search control uses
+								-- the actual Text property; leaving Text empty made Rares List look
+								-- like a dead, blank row.
+								if Search then
+									Dropdowntitle.Text = ''
+									Dropdowntitle.PlaceholderText = Title..': '
+								else
+									Dropdowntitle.Text = Title..': '
+								end
 							end
 	
 							DropdownButton.MouseButton1Click:Connect(function()
@@ -15659,9 +16187,10 @@ local Library = loadstring([[
         Planter = "Planter & Materials",
         Items = "Item Progress",
         Webhook = "Discord Webhook",
+        Debug = "Debug & Diagnostics",
     }
 
-    for _, name in ipairs({"Status", "Farm", "Move", "Hive", "Lag", "Planter", "Items", "Webhook"}) do
+    for _, name in ipairs({"Status", "Farm", "Move", "Hive", "Debug", "Planter", "Items", "Webhook"}) do
         rawPages[name] = main.CreatePage({Page_Name = name, Page_Title = pageTitles[name]})
         -- Wiring only reads Items.Visible to decide whether to run the expensive
         -- old catalog refresh. SeaHub pages own their own visibility internally.
@@ -15724,9 +16253,19 @@ local Library = loadstring([[
                             function(value) emit(key, value) end)
                         adapter._refs[key] = {Render = function(value) control.SetValue(tonumber(value) or 0) end}
                     elseif kind == "Dropdown" then
-                        local control = section.CreateDropdown({Title = label, List = def.Options or {},
-                            Default = def.Default, Search = true}, function(a, b)
-                            emit(key, b ~= nil and b or a)
+                        local multiple = def.Multiple == true
+                        local selectedValues = multiple and (def.Default or {}) or nil
+                        local control = section.CreateDropdown({Title = label,
+                            List = multiple and (def.OptionsMap or {}) or (def.Options or {}),
+                            Default = selectedValues or def.Default, Search = not multiple,
+                            Selected = multiple}, function(a, b)
+                            if multiple then
+                                selectedValues = selectedValues or {}
+                                selectedValues[a] = b and true or nil
+                                emit(key, selectedValues)
+                            else
+                                emit(key, b ~= nil and b or a)
+                            end
                         end)
                         adapter._refs[key] = {Render = function(value)
                             if control and control.SetValue then control.SetValue(value) end
@@ -16115,11 +16654,12 @@ local function kaitunCoerceValue(current, value)
     local kind = type(current)
     if kind == "boolean" then return value and true or false
     elseif kind == "number" then return tonumber(value) or current
-    elseif kind == "string" then return tostring(value) end
+    elseif kind == "string" then return tostring(value)
+    elseif kind == "table" and type(value) == "table" then return value end
     return current
 end
 
--- Control panel maps onto the UI's existing tabs (Status/Farm/Move/Hive/Lag/Planter).
+-- Control panel maps onto the UI's existing tabs (Status/Farm/Move/Hive/Debug/Planter).
 local KAITUN_UI_LAYOUT = {
     {Tab = "Farm", Sections = {
         {"General", {"Enabled", "AutoFarm", "AutoDig", "AutoConvert", "AutoTokens", "FarmField"}},
@@ -16139,11 +16679,14 @@ local KAITUN_UI_LAYOUT = {
         {"Amulets", {"AutoCompareAmulets", "AmuletKeepOld", "RedeemCodes"}},
     }},
     {Tab = "Move", Sections = {
-        {"Movement", {"TweenSpeed", "AutoPlaceSprinkler"}},
+        {"Movement", {"MovementMode", "TweenSpeed", "MoveSpeed", "AutoPlaceSprinkler"}},
         {"Pacing", {"ConvertPercent", "FarmBurstSeconds", "QuestFarmSeconds"}},
     }},
-    {Tab = "Lag", Sections = {
+    {Tab = "Debug", Sections = {
         {"Graphics", {"LowGraphics", "FixLagAdaptive", "FixLagHidePlayers", "FixLagHideBees", "FixLagHideTokens", "FixLagHideFlowers"}},
+        {"Anti Lag", {"FixLagHideHives", "FixLagHideParticles", "FixLagHideDecorations", "FixLagDeleteDecorations", "FixLagHideWeather", "FixLagRemoveTextures", "FixLagPlasticMaterials", "FixLagDisableLights", "FixLagStopBeeAnimations", "FixLagFpsCap"}},
+        {"Detected Features", {"FastShowerTween", "FastCoconutTween", "FastComboCoconutTween", "TeleportToRares", "RaresList"}},
+        {"Rare Selection Fallback", {"RaresListText"}},
     }},
 }
 
@@ -16161,7 +16704,27 @@ local function kaitunControlDefs(layout, config)
                 elseif kind == "number" then
                     def = {Tab = tab.Tab, Key = key, Kind = "Textbox", Numeric = true, Default = value, Label = kaitunHumanize(key)}
                 elseif kind == "string" then
-                    def = {Tab = tab.Tab, Key = key, Kind = "Textbox", Default = value, Label = kaitunHumanize(key)}
+                    if key == "MovementMode" then
+                        def = {Tab = tab.Tab, Key = key, Kind = "Dropdown", Options = {"Tween", "Auto", "Walk"}, Default = value, Label = "Movement Method"}
+                    else
+                        def = {Tab = tab.Tab, Key = key, Kind = "Textbox", Default = value, Label = kaitunHumanize(key)}
+                    end
+                elseif kind == "table" and key == "RaresList" then
+                    def = {Tab = tab.Tab, Key = key, Kind = "Dropdown", Multiple = true,
+                        OptionsMap = {
+                            Sticker = false, ["Gold Egg"] = false, ["Diamond Egg"] = false,
+                            ["Mythic Egg"] = false, ["Gifted Gold Egg"] = false,
+                            ["Gifted Diamond Egg"] = false, ["Gifted Mythic Egg"] = false,
+                            ["Star Egg"] = false, ["Gingerbread Bear"] = false,
+                            ["Tropical Drink"] = false, ["Marshmallow Bee"] = false,
+                            ["Super Smoothie"] = false, ["Purple Potion"] = false,
+                            ["Loaded Dice"] = false, ["Caustic Wax"] = false,
+                            ["Swirled Wax"] = false, Turpentine = false, Neonberry = false,
+                            ["Cloud Vial"] = false, ["Blue Extract"] = false,
+                            ["Red Extract"] = false, ["Star Treat"] = false,
+                            ["Star Jelly"] = false, ["Magic Bean"] = false,
+                            Enzymes = false, Glitter = false, Glue = false, Oil = false,
+                        }, Default = value, Label = "Rares List"}
                 end
                 if def then table.insert(defs, def) end
             end
@@ -16186,6 +16749,38 @@ for _, def in ipairs(controlDefs) do
 end
 
 -- Items tab: bridge catalog/detail từ MaterialSystem (live GetCost -> curated Gear).
+-- Debug detected-feature switches mirror the daubuoi panel. They are opt-in
+-- and leave the normal Auto movement/token route unchanged until enabled.
+UI.OnChange("FastShowerTween", function(value)
+    Config.FastShowerTween = value == true
+    Config.ShowerInstantTP = Config.FastShowerTween
+end)
+UI.OnChange("TeleportToRares", function(value)
+    Config.TeleportToRares = value == true
+    Config.InstantRareTokens = Config.TeleportToRares
+end)
+UI.OnChange("LowGraphics", function(value)
+    Config.LowGraphics = value == true
+    task.spawn(applyLowGraphics, Config.LowGraphics)
+end)
+UI.OnChange("RaresList", function(value)
+    if type(value) ~= "table" then return end
+    Config.RaresList = value
+    for rareName, enabled in pairs(value) do
+        if enabled then RARE_TOKEN_NAME_ALIASES[string.lower(tostring(rareName))] = true end
+    end
+end)
+UI.OnChange("RaresListText", function(value)
+    local text = tostring(value or "")
+    Config.RaresListText = text
+    local selected = {}
+    for name in text:gmatch("[^,]+") do
+        name = name:match("^%s*(.-)%s*$")
+        if name ~= "" then selected[name] = true end
+    end
+    if next(selected) then Config.RaresList = selected end
+end)
+
 pcall(function()
     UI.BindItemSource{
         GetCatalog = MaterialSystem.ItemCatalog,
